@@ -1,0 +1,6 @@
+.idea/
+.claude/
+wsbuild/
+dev/
+Data/
+*.pyc
