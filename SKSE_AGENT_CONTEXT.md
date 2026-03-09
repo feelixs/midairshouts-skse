@@ -144,7 +144,7 @@ auto* typed = skyrim_cast<RE::TargetType*>(form);
 2. **Add passthrough trace logs** to every hook immediately — log what the hook sees before any decision logic. This makes it clear what's firing and when.
 3. **Check the log** (`%USERPROFILE%\Documents\My Games\Skyrim Special Edition\SKSE\<plugin>.log`) after in-game testing.
 4. **Use Ghidra + x64dbg together**: Ghidra for static analysis, x64dbg for runtime verification of addresses and register values.
-
+5. **If you want to use Ghidra yoursself**: Modify ./dev/scripts/ghidra-script-midair.py and direct the user to run it inside Ghidra.
 ---
 
 ## Plugin Entry Point
