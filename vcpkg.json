@@ -1,6 +1,6 @@
 {
     "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg/master/scripts/vcpkg.schema.json",
     "name": "midairshouts",
-    "version-string": "1.0.0",
+    "version-string": "1.0.1",
     "dependencies": ["spdlog"]
 }

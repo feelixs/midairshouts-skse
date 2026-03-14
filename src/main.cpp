@@ -32,42 +32,48 @@ namespace {
     // to shout while a spell is actively being cast.
     // -----------------------------------------------------------------------
     // -----------------------------------------------------------------------
-    // AnimGraphHook — diagnostic only
+    // RequestCastHook
     //
-    // Logs every NotifyAnimationGraph event sent to the player so we can see
-    // exactly which event name fires during a normal ground shout.
-    // That event is what we'll need to replay for mid-air/swimming shouts.
+    // Hooks ActorMagicCaster::RequestCastImpl (vtable slot 0x03).
+    //
+    // For the player's voice caster (source == kOther) while swimming or
+    // falling, the 1hm_behavior sub-behavior is not active so its
+    // EvaluateBeginCast modifier never fires the BeginCast animation event.
+    // We fire it directly here after the original runs, which causes the
+    // shout animation (and its keyframe-driven audio) to play.
     // -----------------------------------------------------------------------
-    struct AnimGraphHook {
-        static bool thunk(RE::IAnimationGraphManagerHolder* a_this, const RE::BSFixedString& a_event)
-        {
-            // IAnimationGraphManagerHolder is a base of Actor — cast up to check
-            auto* actor = skyrim_cast<RE::Actor*>(a_this);
-            if (actor && actor->IsPlayerRef()) {
-                logger::trace("AnimGraph event: '{}'", a_event.c_str());
-            }
-            return func(a_this, a_event);
-        }
-        static inline REL::Relocation<decltype(thunk)> func;
-
-        static void Install()
-        {
-            REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_IAnimationGraphManagerHolder[0] };
-            func = vtbl.write_vfunc(0x01, thunk);
-            logger::info("AnimGraphHook installed");
-        }
-    };
-
     struct RequestCastHook {
         static void thunk(RE::ActorMagicCaster* a_this)
         {
-            RE::Actor* caster = a_this->GetCasterAsActor();
-            bool       isPlayer = caster && caster->IsPlayerRef();
-            logger::trace("RequestCastImpl: source={} state={} isPlayer={}",
-                static_cast<int>(a_this->castingSource),
-                static_cast<int>(a_this->state.underlying()),
-                isPlayer);
             func(a_this);
+
+            if (a_this->castingSource != RE::MagicSystem::CastingSource::kOther)
+                return;
+
+            RE::Actor* actor = a_this->GetCasterAsActor();
+            if (!actor || !actor->IsPlayerRef())
+                return;
+
+            auto* state = actor->AsActorState();
+            if (!state)
+                return;
+
+            bool isSwimming = state->IsSwimming();
+            bool isFalling  = false;
+            if (auto* ctrl = actor->GetCharController(); ctrl) {
+                auto cs = ctrl->context.currentState;
+                isFalling = (cs == RE::hkpCharacterStateType::kJumping ||
+                             cs == RE::hkpCharacterStateType::kInAir);
+            }
+
+            if (isSwimming || isFalling) {
+                RE::MagicItem* spell = a_this->currentSpell;
+                if (!spell)
+                    return;
+                logger::trace("RequestCastHook: CastSpellImmediate for {} player",
+                    isSwimming ? "swimming" : "falling");
+                a_this->CastSpellImmediate(spell, false, actor, 1.0f, false, 0.0f, actor);
+            }
         }
         static inline REL::Relocation<decltype(thunk)> func;
 
@@ -75,9 +81,7 @@ namespace {
         {
             REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_ActorMagicCaster[0] };
             func = vtbl.write_vfunc(0x03, thunk);
-            std::uintptr_t base       = REL::Module::get().base();
-            std::uintptr_t ghidraAddr = func.address() - base + 0x140000000;
-            logger::info("RequestCastImpl Ghidra addr: 0x{:X}", ghidraAddr);
+            logger::info("RequestCastHook installed");
         }
     };
 
@@ -158,7 +162,6 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
-            AnimGraphHook::Install();
             RequestCastHook::Install();
             CheckCastHook::Install();
             logger::info("MidAirShouts hooks installed");
