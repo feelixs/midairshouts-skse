@@ -32,6 +32,7 @@ include("${CommonLibSSE_DIR}/cmake/CommonLibSSE.cmake")
 add_commonlibsse_plugin(${PROJECT_NAME}
     SOURCES
         src/main.cpp
+        src/shouts/whirlwind_sprint.cpp
 )
 
 target_precompile_headers(${PROJECT_NAME}

@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "shouts/whirlwind_sprint.h"
 
 namespace logger = SKSE::log;
 
@@ -95,6 +96,9 @@ namespace {
             // Default_State, which triggers the shout animation and its keyframe-driven audio.
             actor->NotifyAnimationGraph("BeginCastVoice"); // consumed → transition to Default_State
             actor->NotifyAnimationGraph("BeginCastVoice"); // handled by 1hm_behavior → animation + audio
+
+            if (isFalling)
+                WhirlwindSprint::HandleMidAirCast(actor);
 
             // Restore animation state after the shout completes.
             // AddTask re-enqueues drain synchronously in the same game tick — using one
