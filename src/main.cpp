@@ -67,12 +67,14 @@ namespace {
             }
 
             if (isSwimming || isFalling) {
-                RE::MagicItem* spell = a_this->currentSpell;
-                if (!spell)
-                    return;
-                logger::trace("RequestCastHook: CastSpellImmediate for {} player",
+                logger::trace("RequestCastHook: firing shout anim for {} player",
                     isSwimming ? "swimming" : "falling");
-                a_this->CastSpellImmediate(spell, false, actor, 1.0f, false, 0.0f, actor);
+                // The Nemesis wildcard on BeginCastVoice transitions the root state machine
+                // to Default_State (activating 1hm_behavior), but consumes the event in the
+                // process.  Firing it a second time delivers it to 1hm_behavior already in
+                // Default_State, which triggers the shout animation and its keyframe-driven audio.
+                actor->NotifyAnimationGraph("BeginCastVoice"); // consumed → transition to Default_State
+                actor->NotifyAnimationGraph("BeginCastVoice"); // handled by 1hm_behavior → animation + audio
             }
         }
         static inline REL::Relocation<decltype(thunk)> func;
