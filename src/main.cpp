@@ -45,37 +45,93 @@ namespace {
     struct RequestCastHook {
         static void thunk(RE::ActorMagicCaster* a_this)
         {
+            // Evaluate conditions BEFORE calling the original.
+            // RequestCastImpl sets bVoiceReady = false as part of cast initiation, so
+            // we can't check it after.  No cooldown guard is needed here: if the shout
+            // is on cooldown, CheckCast returns a reason we don't bypass, so
+            // RequestCastImpl is never called and this hook never fires.
+            bool fireAnim   = false;
+            bool isSwimming = false;
+            bool isFalling  = false;
+
+            if (a_this->castingSource == RE::MagicSystem::CastingSource::kOther) {
+                RE::Actor* actor = a_this->GetCasterAsActor();
+                if (actor && actor->IsPlayerRef()) {
+                    auto* state = actor->AsActorState();
+                    if (state) {
+                        // RequestCastImpl is called even during cooldown (the charge-up
+                        // animation triggers it).  Don't fire BeginCastVoice then — it
+                        // would interrupt the animation needed for the next CheckCast.
+                        auto* pc = RE::PlayerCharacter::GetSingleton();
+                        const bool onCooldown = pc && pc->GetVoiceRecoveryTime() > 0.0f;
+
+                        if (!onCooldown) {
+                            isSwimming = state->IsSwimming();
+                            if (auto* ctrl = actor->GetCharController(); ctrl) {
+                                auto cs = ctrl->context.currentState;
+                                isFalling = (cs == RE::hkpCharacterStateType::kJumping ||
+                                             cs == RE::hkpCharacterStateType::kInAir);
+                            }
+                            fireAnim = isSwimming || isFalling;
+                        }
+                    }
+                }
+            }
+
             func(a_this);
 
-            if (a_this->castingSource != RE::MagicSystem::CastingSource::kOther)
+            if (!fireAnim)
                 return;
 
             RE::Actor* actor = a_this->GetCasterAsActor();
-            if (!actor || !actor->IsPlayerRef())
+            if (!actor)
                 return;
 
-            auto* state = actor->AsActorState();
-            if (!state)
-                return;
+            logger::trace("RequestCastHook: firing shout anim for {} player",
+                isSwimming ? "swimming" : "falling");
+            // The Nemesis wildcard on BeginCastVoice transitions the root state machine
+            // to Default_State (activating 1hm_behavior), but consumes the event in the
+            // process.  Firing it a second time delivers it to 1hm_behavior already in
+            // Default_State, which triggers the shout animation and its keyframe-driven audio.
+            actor->NotifyAnimationGraph("BeginCastVoice"); // consumed → transition to Default_State
+            actor->NotifyAnimationGraph("BeginCastVoice"); // handled by 1hm_behavior → animation + audio
 
-            bool isSwimming = state->IsSwimming();
-            bool isFalling  = false;
-            if (auto* ctrl = actor->GetCharController(); ctrl) {
-                auto cs = ctrl->context.currentState;
-                isFalling = (cs == RE::hkpCharacterStateType::kJumping ||
-                             cs == RE::hkpCharacterStateType::kInAir);
-            }
+            // Restore animation state after the shout completes.
+            // AddTask re-enqueues drain synchronously in the same game tick — using one
+            // to poll would block the main thread.  Instead, sleep on a background thread
+            // and schedule a single restore task when the time has elapsed.
+            auto handle = actor->GetHandle();
+            std::thread([handle]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                SKSE::GetTaskInterface()->AddTask([handle]() {
+                    const auto actor = handle.get();
+                    if (!actor) return;
 
-            if (isSwimming || isFalling) {
-                logger::trace("RequestCastHook: firing shout anim for {} player",
-                    isSwimming ? "swimming" : "falling");
-                // The Nemesis wildcard on BeginCastVoice transitions the root state machine
-                // to Default_State (activating 1hm_behavior), but consumes the event in the
-                // process.  Firing it a second time delivers it to 1hm_behavior already in
-                // Default_State, which triggers the shout animation and its keyframe-driven audio.
-                actor->NotifyAnimationGraph("BeginCastVoice"); // consumed → transition to Default_State
-                actor->NotifyAnimationGraph("BeginCastVoice"); // handled by 1hm_behavior → animation + audio
-            }
+                    // If the shout active window is still open, the behavior graph will
+                    // clean up naturally — don't interfere.
+                    bool graceActive = false;
+                    actor->GetGraphVariableBool("bVoiceGracePeriod", graceActive);
+                    if (graceActive) return;
+
+                    auto* state = actor->AsActorState();
+                    if (!state) return;
+                    const bool stillSwimming = state->IsSwimming();
+
+                    RE::hkpCharacterStateType cs = RE::hkpCharacterStateType::kOnGround;
+                    if (auto* ctrl = actor->GetCharController(); ctrl)
+                        cs = ctrl->context.currentState;
+                    const bool stillInAir = (cs == RE::hkpCharacterStateType::kJumping ||
+                                             cs == RE::hkpCharacterStateType::kInAir);
+
+                    if (stillSwimming) {
+                        logger::trace("RequestCastHook: restoring swim state");
+                        actor->NotifyAnimationGraph("SwimStart");
+                    } else if (stillInAir) {
+                        logger::trace("RequestCastHook: restoring fall state");
+                        actor->NotifyAnimationGraph("JumpFall");
+                    }
+                });
+            }).detach();
         }
         static inline REL::Relocation<decltype(thunk)> func;
 
