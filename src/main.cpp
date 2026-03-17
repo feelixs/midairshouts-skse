@@ -11,11 +11,10 @@ namespace logger = SKSE::log;
 // Swimming / casting: blocked by ActorMagicCaster::CheckCast returning a
 //   CannotCastReason — cleared by CheckCastHook.
 //
-// Falling / tailFall: ActorMagicCaster::Func20 (0x5b1bc0) contains an
-//   early-exit that aborts voice casts when tailFallCheck (0x6c6760, called
-//   at 0x5b1bd5) returns non-zero.  TailFallCheckHook patches both known
-//   call sites to always return 0, so RequestCastImpl is reached normally
-//   and RequestCastHook fires the shout animation.
+// Falling / tailFall: tailFallCheck (0x6c6760) is called from 20+ sites
+//   to gate shout casts, UI equips, camera, conditions, etc.
+//   TailFallCheckHook hooks the function entry and returns 0 for the player
+//   during the shout window, bypassing all callers at once.
 //
 // tailFall extra blocker: the game re-sends JumpFall(690) every frame while
 //   the tailFall physics condition holds.  The JumpFall wildcard in
@@ -28,38 +27,100 @@ namespace logger = SKSE::log;
 namespace {
 
     // -----------------------------------------------------------------------
-    // JumpFallNotifyHook
+    // AnimGraphEventHook
     //
-    // Hooks IAnimationGraphManagerHolder::NotifyAnimationGraph (vtable slot
-    // 0x01) on the PlayerCharacter sub-vtable (VTABLE_PlayerCharacter[3]).
+    // Hooks BSTEventSink<BSAnimationGraphEvent>::ProcessEvent (vtable slot
+    // 0x01) on PlayerCharacter sub-vtable [2] (offset 0x30 in TESObjectREFR).
     //
-    // When s_suppress is true, "JumpFall" events are silently dropped so the
-    // behavior graph cannot transition back to JumpFallState (which would fire
-    // InterruptCast and cancel the pending voice cast).
-    //
-    // s_suppress is set by RequestCastHook when a tailFall shout begins and
-    // cleared after 1500 ms by the restore callback.
+    // The behavior graph fires "InterruptCast" as an enterNotifyEvent every
+    // time JumpFallState (stateId=2) is entered.  This cancels any pending
+    // voice cast.  During the shout window (s_suppress=true) we drop
+    // InterruptCast events so the cast survives the per-frame JumpFall
+    // re-entry.
     // -----------------------------------------------------------------------
-    struct JumpFallNotifyHook {
-        static bool thunk(RE::IAnimationGraphManagerHolder* a_this, const RE::BSFixedString& a_eventName)
+    struct AnimGraphEventHook {
+        static RE::BSEventNotifyControl thunk(
+            RE::BSTEventSink<RE::BSAnimationGraphEvent>* a_this,
+            const RE::BSAnimationGraphEvent* a_event,
+            RE::BSTEventSource<RE::BSAnimationGraphEvent>* a_source)
         {
-            if (s_suppress && a_eventName == "JumpFall") {
-                logger::trace("JumpFallNotifyHook: suppressing JumpFall (shout window active)");
-                return true;
+            if (a_event) {
+                if (s_suppress) {
+                    logger::trace("AnimGraphEventHook: [{}]", a_event->tag.c_str());
+                    if (a_event->tag == "InterruptCast") {
+                        return RE::BSEventNotifyControl::kContinue;
+                    }
+                    if (a_event->tag == "Voice_SpellFire_Event") {
+                        // The bVoiceReady modifier resets bVoiceReady=true every frame
+                        // because JumpFall replaces the shout animation. Force it false
+                        // so the spell fire handler sees the cast as still active.
+                        if (auto* pc = RE::PlayerCharacter::GetSingleton())
+                            pc->SetGraphVariableBool("bVoiceReady", false);
+                        logger::trace("AnimGraphEventHook: Voice_SpellFire_Event — forced bVoiceReady=false");
+                    }
+                }
             }
-            return func(a_this, a_eventName);
+            return func(a_this, a_event, a_source);
         }
         static inline REL::Relocation<decltype(thunk)> func;
         static inline bool s_suppress = false;
 
         static void Install()
         {
-            // IAnimationGraphManagerHolder is the 4th sub-vtable in TESObjectREFR
-            // (offset 0x38, after TESForm/BSHandleRefObject/BSTEventSink).
-            // NotifyAnimationGraph is slot 0x01 within that sub-vtable.
-            REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[3] };
+            // BSTEventSink<BSAnimationGraphEvent> is the 3rd sub-vtable
+            // in TESObjectREFR (offset 0x30), ProcessEvent is slot 0x01.
+            REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[2] };
             func = vtbl.write_vfunc(0x01, thunk);
-            logger::info("JumpFallNotifyHook installed");
+            logger::info("AnimGraphEventHook installed");
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // TailFallCheckHook
+    //
+    // Patches call sites of tailFallCheck (0x6c6760) using write_call<5>.
+    // When s_suppress is true and the actor is the player, returns 0
+    // (pretending tailFall is not active) so nothing can block the shout.
+    // s_suppress is set by RequestCastHook during the shout window and
+    // cleared after 1500 ms by the restore callback.
+    //
+    // Patched sites (cast-critical):
+    //   0x5b1bd5 — Func20, aborts voice casts before RequestCastImpl
+    //   0x5b1d35 — secondary cast gate (returns 1 if tailFall + type 0xb)
+    //   0x5b09f6 — projectile launcher, early exit if tailFall
+    //   0x5c7107 — shout availability gate (blocks BeginCastVoice anim)
+    //   0x79f6e6 — shout charge handler (gates shout equip/fire)
+    //   0x6b8fe5 — player state check
+    // -----------------------------------------------------------------------
+    struct TailFallCheckHook {
+        static int thunk(RE::Actor* a_actor)
+        {
+            if (s_suppress && a_actor && a_actor->IsPlayerRef()) {
+                return 0;
+            }
+            return func(a_actor);
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+        static inline bool s_suppress = false;
+
+        static void Install()
+        {
+            constexpr std::array sites{
+                0x5b1bd5,  // Func20
+                0x5b1d35,  // secondary cast gate
+                0x5b09f6,  // projectile launcher
+                0x5c7107,  // shout availability gate
+                0x79f6e6,  // shout charge handler
+                0x6b8fe5,  // player state check
+            };
+            for (std::size_t i = 0; i < sites.size(); ++i) {
+                REL::Relocation<std::uintptr_t> site{ REL::Offset(sites[i]) };
+                auto orig = SKSE::GetTrampoline().write_call<5>(
+                    site.address(), reinterpret_cast<std::uintptr_t>(thunk));
+                if (i == 0)
+                    func = orig;  // all sites call the same original
+            }
+            logger::info("TailFallCheckHook installed ({} sites)", sites.size());
         }
     };
 
@@ -148,36 +209,17 @@ namespace {
             }
 
             if (isTailFallAnim) {
-                // Suppress per-frame JumpFall notifications so the behavior graph
-                // cannot return to JumpFallState (which would fire InterruptCast and
-                // cancel the cast) between now and when BeginCastVoice is processed.
-                // Defer BeginCastVoice to the next tick so no JumpFall events are
-                // in-flight when the behavior update runs.
-                JumpFallNotifyHook::s_suppress = true;
-                logger::trace("RequestCastHook: tailFall — JumpFall suppressed, deferring BeginCastVoice");
-                auto h = actor->GetHandle();
-                SKSE::GetTaskInterface()->AddTask([h]() {
-                    const auto a = h.get();
-                    if (!a) return;
-                    // If InterruptCast fired in the previous tick and cancelled the cast,
-                    // bVoiceReady is back to true — re-initiate before sending BeginCastVoice.
-                    bool voiceReady = true;
-                    a->GetGraphVariableBool("bVoiceReady", voiceReady);
-                    logger::trace("RequestCastHook: deferred tailFall — bVoiceReady={}", voiceReady);
-                    if (voiceReady) {
-                        auto* caster = static_cast<RE::ActorMagicCaster*>(
-                            a->GetMagicCaster(RE::MagicSystem::CastingSource::kOther));
-                        if (caster)
-                            func(caster);  // original RequestCastImpl, not thunk — no recursion
-                    }
-                    a->NotifyAnimationGraph("BeginCastVoice");
-                    a->NotifyAnimationGraph("BeginCastVoice");
-                });
+                // Suppress InterruptCast events from the behavior graph so the
+                // per-frame JumpFall re-entry doesn't cancel the voice cast.
+                // Also suppress tailFallCheck returns for C++ call sites.
+                AnimGraphEventHook::s_suppress = true;
+                TailFallCheckHook::s_suppress = true;
+                logger::trace("RequestCastHook: tailFall — suppressed, sending BeginCastVoice×2");
             } else {
                 logger::trace("RequestCastHook: sending BeginCastVoice×2");
-                actor->NotifyAnimationGraph("BeginCastVoice");
-                actor->NotifyAnimationGraph("BeginCastVoice");
             }
+            actor->NotifyAnimationGraph("BeginCastVoice");
+            actor->NotifyAnimationGraph("BeginCastVoice");
 
             // Restore animation state after the shout completes.
             // AddTask re-enqueues drain synchronously in the same game tick — using one
@@ -196,7 +238,8 @@ namespace {
                     actor->GetGraphVariableBool("bVoiceGracePeriod", graceActive);
                     if (graceActive) return;
 
-                    JumpFallNotifyHook::s_suppress = false;
+                    AnimGraphEventHook::s_suppress = false;
+                    TailFallCheckHook::s_suppress = false;
 
                     auto* state = actor->AsActorState();
                     if (!state) return;
@@ -279,39 +322,6 @@ namespace {
         }
     };
 
-    // -----------------------------------------------------------------------
-    // TailFallCheckHook
-    //
-    // Patches two call sites of tailFallCheck (0x6c6760) using write_call<5>:
-    //
-    // 1) 0x5b1bd5 — inside ActorMagicCaster::Func20 (0x5b1bc0).
-    //    Early-exit guard that aborts voice casts before RequestCastImpl is
-    //    reached.  Returning 0 allows RequestCastImpl to run normally.
-    //
-    // 2) 0x5c7107 — inside the shout availability gate (0x5c70b0).
-    //    Gate returns 0 (blocked) for all shouts when tailFallCheck != 0,
-    //    which causes the behavior graph's 1hm_behavior to silently skip
-    //    the BeginCastVoice animation even after RequestCastImpl runs.
-    //    Returning 0 makes the gate return 1 (allowed) in tailFall.
-    // -----------------------------------------------------------------------
-    struct TailFallCheckHook {
-        static int thunk() { return 0; }
-        static inline REL::Relocation<decltype(thunk)> func;
-
-        static void Install()
-        {
-            REL::Relocation<std::uintptr_t> site1{ REL::Offset(0x5b1bd5) };
-            func = SKSE::GetTrampoline().write_call<5>(
-                site1.address(), reinterpret_cast<std::uintptr_t>(thunk));
-
-            REL::Relocation<std::uintptr_t> site2{ REL::Offset(0x5c7107) };
-            SKSE::GetTrampoline().write_call<5>(
-                site2.address(), reinterpret_cast<std::uintptr_t>(thunk));
-
-            logger::info("TailFallCheckHook installed (2 sites)");
-        }
-    };
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -344,11 +354,11 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     auto* plugin = SKSE::PluginDeclaration::GetSingleton();
     logger::info("MidAirShouts v{} loading", plugin->GetVersion());
 
-    SKSE::AllocTrampoline(32);  // TailFallCheckHook: 2× write_call<5> = 28B
+    SKSE::AllocTrampoline(96);  // TailFallCheckHook: 6× write_call<5> = 84B + padding
 
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
         if (msg->type == SKSE::MessagingInterface::kDataLoaded) {
-            JumpFallNotifyHook::Install();
+            AnimGraphEventHook::Install();
             RequestCastHook::Install();
             CheckCastHook::Install();
             TailFallCheckHook::Install();
